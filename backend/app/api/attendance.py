@@ -2,12 +2,13 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, func, or_
 
 from app.db.session import get_db
 from app.models import User, UserRole, Course, AttendanceSession, Attendance, Enrollment
-from app.schemas.attendance import ( AttendanceSessionCreate, AttendanceSessionResponse, AttendanceMarkResponse)
+from app.schemas.attendance import ( AttendanceSessionCreate, AttendanceSessionResponse, AttendanceMarkResponse, SessionAttendanceResponse, StudentAttendanceResponse, AttendanceSummaryResponse)
 from app.core.permissions import require_role
+
 
 
 router = APIRouter(
@@ -240,3 +241,207 @@ async def mark_attendance(
     await db.refresh(new_attendance)
 
     return new_attendance
+
+
+
+@router.get(
+    "/my-records",
+    response_model=list[StudentAttendanceResponse]
+)
+async def get_my_attendance_records(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(
+        require_role(UserRole.STUDENT)
+    )
+):
+    result = await db.execute(
+        select(
+            Attendance.id,
+            Attendance.session_id,
+            Course.course_code,
+            Course.title.label("course_title"),
+            AttendanceSession.title.label("session_title"),
+            Attendance.marked_at,
+            Attendance.status
+        )
+        .join(
+            AttendanceSession,
+            Attendance.session_id == AttendanceSession.id
+        )
+        .join(
+            Course,
+            AttendanceSession.course_id == Course.id
+        )
+        .where(
+            Attendance.student_id == current_user.id
+        )
+        .order_by(Attendance.marked_at.desc())
+    )
+
+    attendance_records = result.mappings().all()
+
+    return [
+        StudentAttendanceResponse(**record)
+        for record in attendance_records
+    ]
+
+
+
+
+
+@router.get(
+    "/sessions/{session_id}/records",
+    response_model=list[SessionAttendanceResponse]
+)
+async def get_session_attendance_records(
+    session_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(
+        require_role(UserRole.LECTURER, UserRole.ADMIN)
+    )
+):
+    # Find the attendance session
+    result = await db.execute(
+        select(AttendanceSession).where(
+            AttendanceSession.id == session_id
+        )
+    )
+    attendance_session = result.scalar_one_or_none()
+
+    if attendance_session is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Attendance session not found"
+        )
+
+    # Make sure lecturers can only view their own sessions
+    if (
+        current_user.role == UserRole.LECTURER
+        and attendance_session.lecturer_id != current_user.id
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="You cannot view records for this session"
+        )
+
+    # Retrieve attendance records and student details
+    result = await db.execute(
+        select(
+            Attendance.id,
+            Attendance.student_id,
+            User.full_name,
+            User.email,
+            Attendance.marked_at,
+            Attendance.status
+        )
+        .join(User, Attendance.student_id == User.id)
+        .where(Attendance.session_id == session_id)
+        .order_by(Attendance.marked_at.desc())
+    )
+
+    records = result.mappings().all()
+
+    return [
+        SessionAttendanceResponse(**record)
+        for record in records
+    ]
+
+
+
+
+
+
+@router.get(
+    "/courses/{course_id}/summary",
+    response_model=AttendanceSummaryResponse
+)
+async def get_course_attendance_summary(
+    course_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(
+        require_role(UserRole.LECTURER, UserRole.ADMIN)
+    )
+):
+    # Find the course
+    result = await db.execute(
+        select(Course).where(Course.id == course_id)
+    )
+    course = result.scalar_one_or_none()
+
+    if course is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Course not found"
+        )
+
+    # Check lecturer ownership
+    if (
+        current_user.role == UserRole.LECTURER
+        and course.lecturer_id != current_user.id
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="You cannot view this course"
+        )
+
+    # Define completed sessions
+    completed_condition = or_(
+        AttendanceSession.is_active.is_(False),
+        AttendanceSession.expires_at <= datetime.now(timezone.utc)
+    )
+
+    # Count completed sessions
+    result = await db.execute(
+        select(func.count(AttendanceSession.id)).where(
+            AttendanceSession.course_id == course_id,
+            completed_condition
+        )
+    )
+    total_sessions = result.scalar_one()
+
+    # Count enrolled students
+    result = await db.execute(
+        select(func.count(Enrollment.id)).where(
+            Enrollment.course_id == course_id
+        )
+    )
+    total_students = result.scalar_one()
+
+    # Count present attendance records in completed sessions
+    result = await db.execute(
+        select(func.count(Attendance.id))
+        .join(
+            AttendanceSession,
+            Attendance.session_id == AttendanceSession.id
+        )
+        .where(
+            AttendanceSession.course_id == course_id,
+            completed_condition,
+            Attendance.status == "PRESENT"
+        )
+    )
+    present = result.scalar_one()
+
+    # Calculate total possible attendances
+    total_possible = total_students * total_sessions
+
+    # Calculate absences
+    absent = total_possible - present
+
+    # Calculate attendance percentage
+    percentage = (
+        (present / total_possible) * 100
+        if total_possible > 0 else 0
+    )
+
+    return AttendanceSummaryResponse(
+        course_id=course.id,
+        course_code=course.course_code,
+        course_title=course.title,
+        total_students=total_students,
+        total_sessions=total_sessions,
+        total_possible_attendances=total_possible,
+        present=present,
+        absent=absent,
+        attendance_percentage=round(percentage, 2)
+    )

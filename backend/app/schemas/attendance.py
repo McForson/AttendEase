@@ -35,3 +35,35 @@ class AttendanceMarkResponse(BaseModel):
     status: str
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class StudentAttendanceResponse(BaseModel):
+    id: int
+    session_id: int
+    course_code: str
+    course_title: str
+    session_title: str
+    marked_at: datetime
+    status: str
+
+
+
+class SessionAttendanceResponse(BaseModel):
+    id: int
+    student_id: int
+    full_name: str
+    email: str
+    marked_at: datetime
+    status: str
+
+
+class AttendanceSummaryResponse(BaseModel):
+    course_id: int
+    course_code: str
+    course_title: str
+    total_students: int
+    total_sessions: int
+    total_possible_attendances: int
+    present: int
+    absent: int
+    attendance_percentage: float

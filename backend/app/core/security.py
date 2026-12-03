@@ -57,3 +57,19 @@ def decode_access_token(token: str) -> dict | None:
     except JWTError:
         return None
 
+
+#generate a QR token for attendance session
+def create_qr_token(session_id: int) -> str:
+    expire = datetime.now(timezone.utc) + timedelta(seconds=30)
+
+    payload = {
+        "session_id": session_id,
+        "type": "attendance_qr",
+        "exp": expire
+    }
+
+    return jwt.encode(
+        payload,
+        settings.secret_key,
+        algorithm="HS256"
+    )
