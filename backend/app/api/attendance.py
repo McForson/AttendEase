@@ -6,10 +6,12 @@ from sqlalchemy import select, func, or_
 
 from app.db.session import get_db
 from app.models import User, UserRole, Course, AttendanceSession, Attendance, Enrollment
-from app.schemas.attendance import ( AttendanceSessionCreate, AttendanceSessionResponse, AttendanceMarkResponse, SessionAttendanceResponse, StudentAttendanceResponse, AttendanceSummaryResponse)
+from app.schemas.attendance import ( AttendanceSessionCreate, AttendanceSessionResponse, AttendanceMarkResponse, SessionAttendanceResponse, StudentAttendanceResponse, AttendanceSummaryResponse, QRAttendanceRequest ) 
 from app.core.permissions import require_role
 
-
+from fastapi.responses import StreamingResponse
+from app.services.qr_service import generate_qr_code
+from app.core.security import create_qr_token, verify_qr_token
 
 router = APIRouter(
     prefix="/attendance",
@@ -152,95 +154,6 @@ async def close_attendance_session(
     return attendance_session
 
 
-
-
-@router.post(
-    "/sessions/{session_id}/mark",
-    response_model=AttendanceMarkResponse,
-    status_code=status.HTTP_201_CREATED
-)
-async def mark_attendance(
-    session_id: int,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(
-        require_role(UserRole.STUDENT)
-    )
-):
-    result = await db.execute(
-        select(AttendanceSession).where(
-            AttendanceSession.id == session_id
-        )
-    )
-
-    attendance_session = result.scalar_one_or_none()
-
-    if attendance_session is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Attendance session not found"
-        )
-
-
-    if not attendance_session.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="This attendance session is closed"
-        )
-
-    now = datetime.now(timezone.utc)
-
-    if attendance_session.expires_at <= now:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="This attendance session has expired"
-        )
-
-
-    result = await db.execute(
-        select(Enrollment).where(
-            Enrollment.student_id == current_user.id,
-            Enrollment.course_id == attendance_session.course_id
-        )
-    )
-
-    enrollment = result.scalar_one_or_none()
-
-    if enrollment is None:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You are not enrolled in this course"
-        )
-
-
-    result = await db.execute(
-        select(Attendance).where(
-            Attendance.session_id == attendance_session.id,
-            Attendance.student_id == current_user.id
-        )
-    )
-
-    existing_attendance = result.scalar_one_or_none()
-
-    if existing_attendance is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="You have already marked attendance for this session"
-        )
-
-
-    new_attendance = Attendance(
-        session_id=attendance_session.id,
-        student_id=current_user.id,
-        status="PRESENT"
-    )
-
-    db.add(new_attendance)
-
-    await db.commit()
-
-    await db.refresh(new_attendance)
-
-    return new_attendance
 
 
 
@@ -445,3 +358,136 @@ async def get_course_attendance_summary(
         absent=absent,
         attendance_percentage=round(percentage, 2)
     )
+
+
+
+@router.get("/sessions/{session_id}/qr")
+async def get_session_qr(
+    session_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(
+        require_role(UserRole.LECTURER)
+    )
+):
+    result = await db.execute(
+        select(AttendanceSession).where(
+            AttendanceSession.id == session_id
+        )
+    )
+
+    session = result.scalar_one_or_none()
+
+    if not session:
+        raise HTTPException(
+            status_code=404,
+            detail="Attendance session not found"
+        )
+
+    if session.lecturer_id != current_user.id:
+        raise HTTPException(
+            status_code=403,
+            detail="You do not own this attendance session"
+        )
+
+    if not session.is_active or session.expires_at <= datetime.now(timezone.utc):
+        raise HTTPException(
+            status_code=400,
+            detail="This attendance session is no longer active"
+        )
+
+    token = create_qr_token(
+        session.id,
+        session.expires_at
+    )
+
+    qr_image = generate_qr_code(token)
+
+    return StreamingResponse(
+        qr_image,
+        media_type="image/png",
+        headers={"Cache-Control": "no-store"}
+    )
+
+
+@router.post("/mark")
+async def mark_attendance_with_qr(
+    data: QRAttendanceRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(
+        require_role(UserRole.STUDENT)
+    )
+):
+    payload = verify_qr_token(data.token)
+
+    if not payload:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or expired QR code"
+        )
+
+    session_id = payload["session_id"]
+
+    # Find the attendance session
+    result = await db.execute(
+        select(AttendanceSession).where(
+            AttendanceSession.id == session_id
+        )
+    )
+
+    attendance_session = result.scalar_one_or_none()
+
+    if not attendance_session:
+        raise HTTPException(
+            status_code=404,
+            detail="Attendance session not found"
+        )
+
+    # Check whether the session is active
+    if (
+        not attendance_session.is_active
+        or attendance_session.expires_at <= datetime.now(timezone.utc)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Attendance session is no longer active"
+        )
+
+    # Check student enrollment
+    enrollment_result = await db.execute(
+        select(Enrollment).where(
+            Enrollment.student_id == current_user.id,
+            Enrollment.course_id == attendance_session.course_id
+        )
+    )
+
+    if not enrollment_result.scalar_one_or_none():
+        raise HTTPException(
+            status_code=403,
+            detail="You are not enrolled in this course"
+        )
+
+    # Check duplicate attendance
+    attendance_result = await db.execute(
+        select(Attendance).where(
+            Attendance.session_id == session_id,
+            Attendance.student_id == current_user.id
+        )
+    )
+
+    if attendance_result.scalar_one_or_none():
+        raise HTTPException(
+            status_code=409,
+            detail="You have already marked attendance"
+        )
+
+    attendance = Attendance(
+        session_id=session_id,
+        student_id=current_user.id,
+        status="PRESENT"
+    )
+
+    db.add(attendance)
+    await db.commit()
+    await db.refresh(attendance)
+
+    return attendance

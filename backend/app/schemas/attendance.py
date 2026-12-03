@@ -67,3 +67,7 @@ class AttendanceSummaryResponse(BaseModel):
     present: int
     absent: int
     attendance_percentage: float
+
+
+class QRAttendanceRequest(BaseModel):
+    token: str

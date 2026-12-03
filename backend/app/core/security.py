@@ -73,3 +73,47 @@ def create_qr_token(session_id: int) -> str:
         settings.secret_key,
         algorithm="HS256"
     )
+
+
+
+def verify_qr_token(token: str) -> dict | None:
+    try:
+        payload = jwt.decode(
+            token,
+            settings.secret_key,
+            algorithms=["HS256"]
+        )
+
+        if payload.get("type") != "attendance_qr":
+            return None
+
+        session_id = payload.get("session_id")
+
+        if not isinstance(session_id, int):
+            return None
+
+        return payload
+
+    except JWTError:
+        return None
+
+
+
+def create_qr_token(session_id: int, session_expires_at: datetime) -> str:
+    now = datetime.now(timezone.utc)
+
+    token_expiry = now + timedelta(seconds=30)
+
+    expire = min(token_expiry, session_expires_at)
+
+    payload = {
+        "session_id": session_id,
+        "type": "attendance_qr",
+        "exp": expire
+    }
+
+    return jwt.encode(
+        payload,
+        settings.secret_key,
+        algorithm="HS256"
+    )
